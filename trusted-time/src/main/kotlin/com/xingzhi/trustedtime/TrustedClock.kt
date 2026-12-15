@@ -4,11 +4,11 @@ import java.time.Duration
 import java.time.Instant
 import kotlin.math.absoluteValue
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -63,26 +63,7 @@ class TrustedClock(
     private suspend fun refreshInternal(): TrustedTime {
         _status.value = TrustedTimeStatus.Synchronizing
         val before = deviceTime.monotonic()
-        val successful = coroutineScope {
-            sources.map { source ->
-                async {
-                    try {
-                        source.now()
-                    } catch (error: Throwable) {
-                        error.rethrowCancellation()
-                        null
-                    }
-                }
-            }.awaitAll().filterNotNull()
-        }
-        if (successful.size < minimumSourceAgreement) {
-            throw TrustedTimeException.SourceFailed(
-                IllegalStateException("Only ${successful.size} trusted time source(s) succeeded."),
-            )
-        }
-
-        val consensus = largestConsensus(successful)
-        if (consensus.size < minimumSourceAgreement) throw TrustedTimeException.SourcesDisagree
+        val consensus = collectConsensus()
         val after = deviceTime.monotonic()
         if (after < before) throw TrustedTimeException.RefreshRequired
         val trustedInstant = consensus.sorted()[consensus.size / 2]
@@ -100,6 +81,42 @@ class TrustedClock(
                 agreeingSources = consensus.size,
             )
         }
+    }
+
+    // The threshold alone may be a minority on clocks configured with more than three sources.
+    // Only stop early for a strict majority. Otherwise keep the full-set selection and tie order.
+    private suspend fun collectConsensus(): List<Instant> = coroutineScope {
+        val replies = Channel<Pair<Int, Result<Instant>>>(sources.size)
+        val requests = sources.mapIndexed { index, source ->
+            launch {
+                val reading = runCatching { source.now() }
+                replies.trySend(index to reading)
+            }
+        }
+        val readings = arrayOfNulls<Instant>(sources.size)
+        val majority = maxOf(minimumSourceAgreement, sources.size / 2 + 1)
+        repeat(sources.size) {
+            val (index, result) = replies.receive()
+            result.exceptionOrNull()?.rethrowCancellation()
+            readings[index] = result.getOrNull()
+            val successful = readings.filterNotNull()
+            if (successful.size >= majority && it < sources.lastIndex) {
+                val consensus = largestConsensus(successful)
+                if (consensus.size >= majority) {
+                    requests.forEach { request -> request.cancel() }
+                    return@coroutineScope consensus
+                }
+            }
+        }
+        val successful = readings.filterNotNull()
+        if (successful.size < minimumSourceAgreement) {
+            throw TrustedTimeException.SourceFailed(
+                IllegalStateException("Only ${successful.size} trusted time source(s) succeeded."),
+            )
+        }
+        val consensus = largestConsensus(successful)
+        if (consensus.size < minimumSourceAgreement) throw TrustedTimeException.SourcesDisagree
+        consensus
     }
 
     private fun largestConsensus(readings: List<Instant>): List<Instant> = readings

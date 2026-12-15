@@ -12,5 +12,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "trusted-time"
+rootProject.name = "trusted-time-build"
 include(":trusted-time")

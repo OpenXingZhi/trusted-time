@@ -3,12 +3,16 @@ package com.xingzhi.trustedtime
 import java.time.Duration
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.Test
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class TrustedClockTest {
     private val base = Instant.parse("2026-08-13T12:00:00Z")
 
@@ -97,6 +101,60 @@ class TrustedClockTest {
         )
 
         assertTrue(clock.now().exceptionOrNull() is TrustedTimeException.SourceFailed)
+    }
+
+    @Test
+    fun `two agreeing sources cancel a slow third and save the anchor`() = runTest {
+        val store = MemoryStore()
+        var cancelled = false
+        val clock = TrustedClock(
+            listOf(
+                TimeSource { try { awaitCancellation() } finally { cancelled = true } },
+                TimeSource { delay(120); base },
+                TimeSource { delay(180); base.plusSeconds(1) },
+            ), store, FakeDeviceTime(),
+        )
+        assertEquals(base.plusSeconds(1), clock.now().getOrThrow().instant)
+        assertEquals(180L, currentTime)
+        assertTrue(cancelled)
+        assertEquals(base.plusSeconds(1), store.anchor?.trustedInstant)
+        assertEquals(2, (clock.status.value as TrustedTimeStatus.Available).agreeingSources)
+    }
+
+    @Test
+    fun `disagreement waits for the deciding reading`() = runTest {
+        val clock = TrustedClock(
+            listOf(
+                TimeSource { base },
+                TimeSource { base.plusSeconds(30) },
+                TimeSource { delay(500); base.plusSeconds(2) },
+            ), MemoryStore(), FakeDeviceTime(),
+        )
+        assertEquals(base.plusSeconds(2), clock.refresh().getOrThrow().instant)
+        assertEquals(500L, currentTime)
+    }
+
+    @Test
+    fun `an early majority does not override a stricter agreement requirement`() = runTest {
+        val store = MemoryStore()
+        val clock = TrustedClock(
+            listOf(TimeSource { base }, TimeSource { base }, TimeSource { delay(500); error("offline") }),
+            store, FakeDeviceTime(), minimumSourceAgreement = 3,
+        )
+        assertTrue(clock.refresh().exceptionOrNull() is TrustedTimeException.SourceFailed)
+        assertEquals(null, store.anchor)
+        assertEquals(500L, currentTime)
+    }
+
+    @Test
+    fun `a minority waits for the complete set before applying the configured minimum`() = runTest {
+        val clock = TrustedClock(
+            listOf(TimeSource { base }, TimeSource { base }, TimeSource { delay(200); error("offline") },
+                TimeSource { delay(500); base.plusSeconds(60) }),
+            MemoryStore(), FakeDeviceTime(), minimumSourceAgreement = 2,
+        )
+        assertEquals(base, clock.now().getOrThrow().instant)
+        assertEquals(500L, currentTime)
     }
 
     private fun clock(
